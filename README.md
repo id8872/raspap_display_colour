@@ -75,15 +75,14 @@ Install Python deps (if Kivy not installed via apt, you can use pip — on Pi, a
 ```bash
 pip3 install --upgrade requests
 # Optional speed test backends:
-pip3 install speedtest-cli  # CLI variant
-pip3 install speedtest      # Python module (by sivel)
+pip3 install speedtest-cli  # Provides both the `speedtest-cli` command and the Python `speedtest` module
 # Ookla CLI (optional): see https://www.speedtest.net/apps/cli for repo & install
 ```
 
 Clone/copy this project so that:
 ```
 project/
-  raspap_touch.py
+  raspap_touch_kivy.py
   assets/
     DejaVuSans.ttf
     DejaVuSans-Bold.ttf
@@ -160,7 +159,7 @@ RaspAP use:
 
 From the project directory:
 ```bash
-python3 raspap_touch.py
+python3 raspap_touch_kivy.py
 ```
 
 The app opens fullscreen at 480×320, repaints the screen black on exit, and restores GeoIP periodically.
@@ -185,7 +184,7 @@ Group=pi
 WorkingDirectory=/home/pi/raspap-touch
 Environment=RASPAP_API_KEY=your_token_here
 Environment=RASPAP_API_BASE_URL=http://127.0.0.1:8081
-ExecStart=/usr/bin/python3 /home/pi/raspap-touch/raspap_touch.py
+ExecStart=/usr/bin/python3 /home/pi/raspap-touch/raspap_touch_kivy.py
 Restart=on-failure
 
 # If using KMS/DRM, ensure a session exists; under X11 you may need DISPLAY=:0
@@ -222,10 +221,14 @@ which wpa_cli nmcli openvpn ip systemctl killall
 
 Example sudoers (edit with sudo visudo):
 ```
-pi ALL=(root) NOPASSWD: /usr/sbin/wpa_cli, /usr/bin/nmcli, /usr/sbin/openvpn, /usr/bin/killall, /sbin/ip, /bin/systemctl
+pi ALL=(root) NOPASSWD: /usr/sbin/wpa_cli, /usr/bin/nmcli, /usr/sbin/openvpn --daemon --config /home/pi/raspap-touch/assets/ovpn/*.ovpn, /usr/bin/killall openvpn, /sbin/ip addr flush dev wlan0, /sbin/ip addr flush dev wlan1, /bin/systemctl reboot, /bin/systemctl poweroff
 ```
 
-Adjust paths to match your system. Without sudoers, the app may prompt or fail to perform actions.
+Security notes:
+- Adjust paths to match your system (`which wpa_cli nmcli openvpn ip systemctl killall`).
+- Only place trusted `.ovpn` files inside `assets/ovpn/` and keep them non-writable by untrusted users, since OpenVPN runs with root privileges.
+- `RASPAP_API_BASE_URL` defaults to `http://localhost:8081`; use `https://` if connecting to a non-local host.
+- GeoIP lookups use `http://ip-api.com/` (free tier is HTTP-only); switch to an HTTPS provider if you need encrypted GeoIP requests.
 
 ---
 
@@ -260,7 +263,7 @@ Adjust paths to match your system. Without sudoers, the app may prompt or fail t
 - VPN doesn’t connect:
   - Check that assets/ovpn/<profile>.ovpn exists and is valid; logs in journalctl -u raspap-touch or run in terminal for debug
 - Speed test fails:
-  - Install at least one backend: pip install speedtest or speedtest-cli or Ookla CLI
+  - Install at least one backend: `pip3 install speedtest-cli` or the official Ookla CLI
 - Fonts missing:
   - Ensure DejaVuSans.ttf, DejaVuSans-Bold.ttf, fontawesome.otf are present in assets/
 - Display not fullscreen or won’t start:
@@ -317,7 +320,7 @@ Add your own photos/screens under docs/ or assets/ and reference them here.
 
 - Run in a terminal to see logs:
 ```bash
-LOG_LEVEL=DEBUG python3 raspap_touch.py
+LOG_LEVEL=DEBUG python3 raspap_touch_kivy.py
 ```
 - Tweak KV rules in the build() method (kv_string) for quick UI changes.
 - PRs/issues welcome!

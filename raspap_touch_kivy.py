@@ -12,9 +12,11 @@ import logging
 import threading
 import time
 import shutil
+import re
 from pathlib import Path
 from functools import partial
 from contextlib import contextmanager
+from urllib.parse import urlparse
 
 import requests
 
@@ -50,7 +52,7 @@ from kivy.uix.popup import Popup
 from kivy.uix.scrollview import ScrollView
 from kivy.properties import StringProperty, NumericProperty, ListProperty
 from kivy.lang import Builder
-from kivy.utils import get_color_from_hex
+from kivy.utils import get_color_from_hex, escape_markup
 from kivy.uix.image import Image
 from kivy.event import EventDispatcher
 from kivy.uix.floatlayout import FloatLayout
@@ -82,18 +84,40 @@ DEFAULT_CONFIG = {
     }
 }
 
+def _merge_config(defaults: dict, override: dict) -> dict:
+    merged = json.loads(json.dumps(defaults))
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k].update(v)
+        else:
+            merged[k] = v
+    return merged
+
 try:
-    with open(SCRIPT_DIR / 'config.json', 'r') as f:
-        CONFIG = json.load(f)
+    with open(SCRIPT_DIR / 'config.json', 'r', encoding='utf-8') as f:
+        loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("config.json root must be a JSON object")
+        CONFIG = _merge_config(DEFAULT_CONFIG, loaded)
         log.info("Successfully loaded config.json")
-except (FileNotFoundError, json.JSONDecodeError) as e:
+except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError) as e:
     log.warning(f"Could not load or parse config.json: {e}. Using default values.")
-    CONFIG = DEFAULT_CONFIG
+    CONFIG = json.loads(json.dumps(DEFAULT_CONFIG))
 
 Window.clearcolor = get_color_from_hex("#2C3E50")
 
+def _validate_base_url(raw_url: str) -> str:
+    candidate = (raw_url or "http://localhost:8081").strip().rstrip("/")
+    parsed = urlparse(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        log.warning("Invalid RASPAP_API_BASE_URL scheme or host; falling back to http://localhost:8081")
+        return "http://localhost:8081"
+    if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        log.warning("RASPAP_API_BASE_URL uses unencrypted HTTP to a non-local host; consider HTTPS.")
+    return candidate
+
 RASPAP_API_KEY = os.environ.get("RASPAP_API_KEY")
-RASPAP_BASE_URL = os.environ.get("RASPAP_API_BASE_URL", "http://localhost:8081")
+RASPAP_BASE_URL = _validate_base_url(os.environ.get("RASPAP_API_BASE_URL", "http://localhost:8081"))
 
 # Font Awesome
 FA_FONT_FILE = str(ASSETS_DIR / "fontawesome.otf")
@@ -143,26 +167,42 @@ THEME = ThemeManager(CONFIG)
 # ------------------------------------------------------------
 # Helpers: subprocess, raspap api, busy/toast overlays, threading
 # ------------------------------------------------------------
-def run_cmd(cmd, timeout=10, shell=False) -> str:
+_IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$")
+
+def _is_valid_iface(iface: str) -> bool:
+    return isinstance(iface, str) and bool(_IFACE_RE.match(iface))
+
+def _is_safe_cli_value(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not value.startswith("-")
+        and not any(ch in value for ch in ("\x00", "\n", "\r"))
+    )
+
+def _clean_text(value, max_len=64, fallback="N/A") -> str:
+    if not isinstance(value, str):
+        return fallback
+    cleaned = "".join(ch for ch in value if ch.isprintable()).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len]
+
+def run_cmd(cmd, timeout=10) -> str:
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        log.warning("run_cmd requires a non-empty argument list, got: %r", type(cmd).__name__)
+        return ""
+    args = [str(part) for part in cmd]
     try:
-        if shell:
-            completed = subprocess.run(
-                cmd, shell=True, check=True, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=timeout, text=True
-            )
-        else:
-            import shlex as _sh
-            if isinstance(cmd, str):
-                cmd = _sh.split(cmd)
-            completed = subprocess.run(
-                cmd, check=True, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=timeout, text=True
-            )
+        completed = subprocess.run(
+            args, shell=False, check=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout, text=True
+        )
         return completed.stdout.strip()
     except subprocess.TimeoutExpired:
-        log.warning("Command timed-out: %s", cmd)
+        log.warning("Command timed-out: %s", args[0])
         return ""
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
         return ""
 
 
@@ -400,7 +440,7 @@ def get_saved_networks_nmcli():
     ssids = set()
     try:
         cp = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"],
+            ["nmcli", "-t", "--escape", "no", "-f", "NAME,TYPE", "connection", "show"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=6
         )
         if cp.returncode != 0 or not cp.stdout:
@@ -409,11 +449,11 @@ def get_saved_networks_nmcli():
         for line in cp.stdout.splitlines():
             if not line:
                 continue
-            name, _, typ = line.partition(":")
-            if typ in ("wifi", "802-11-wireless"):
+            name, sep, typ = line.rpartition(":")
+            if sep and typ in ("wifi", "802-11-wireless") and _is_safe_cli_value(name):
                 names.append(name)
         for name in names:
-            ssid = run_cmd(["nmcli", "-s", "-g", "802-11-wireless.ssid", "connection", "show", name], timeout=4)
+            ssid = run_cmd(["nmcli", "-s", "-g", "802-11-wireless.ssid", "connection", "show", "--", name], timeout=4)
             if ssid:
                 ssids.add(ssid.strip())
     except Exception as e:
@@ -421,6 +461,8 @@ def get_saved_networks_nmcli():
     return ssids
 
 def scan_nmcli(iface: str):
+    if not _is_valid_iface(iface):
+        return {}
     _ = run_cmd(["nmcli", "device", "wifi", "rescan", "ifname", iface], timeout=6)
     out = run_cmd(["nmcli", "-t", "--escape", "no", "-f", "SSID,SIGNAL,SECURITY",
                    "device", "wifi", "list", "ifname", iface], timeout=10)
@@ -430,22 +472,24 @@ def scan_nmcli(iface: str):
     for line in out.splitlines():
         if not line:
             continue
-        parts = line.split(":")
-        if len(parts) < 2:
+        parts = line.rsplit(":", 2)
+        if len(parts) < 3:
             continue
         ssid = parts[0].strip()
         if not ssid:
             continue
         try:
             signal = int(parts[1])
-        except Exception:
+        except ValueError:
             signal = 0
-        security = parts[2] if len(parts) > 2 else ""
+        security = parts[2]
         if ssid not in results or signal > results[ssid]["signal"]:
             results[ssid] = {"signal": signal, "security": security}
     return results
 
 def scan_wpa_cli(iface: str):
+    if not _is_valid_iface(iface):
+        return {}
     _ = run_cmd(["sudo", "wpa_cli", "-i", iface, "scan"], timeout=5)
     results = {}
     for _ in range(4):
@@ -474,6 +518,8 @@ def scan_wpa_cli(iface: str):
     return results
 
 def connect_wpa_cli(iface: str, ssid: str) -> bool:
+    if not _is_valid_iface(iface) or not isinstance(ssid, str) or not ssid:
+        return False
     out = run_cmd(["sudo", "wpa_cli", "-i", iface, "list_networks"], timeout=6)
     if not out:
         return False
@@ -483,7 +529,7 @@ def connect_wpa_cli(iface: str, ssid: str) -> bool:
         if len(parts) >= 2 and parts[1] == ssid:
             nid = parts[0]
             break
-    if not nid:
+    if not nid or not nid.isdigit():
         return False
     _ = run_cmd(["sudo", "wpa_cli", "-i", iface, "select_network", nid], timeout=6)
     _ = run_cmd(["sudo", "wpa_cli", "-i", iface, "enable_network", nid], timeout=6)
@@ -491,14 +537,22 @@ def connect_wpa_cli(iface: str, ssid: str) -> bool:
     return True
 
 def connect_nmcli(iface: str, ssid: str) -> bool:
-    cp = subprocess.run(["sudo", "nmcli", "device", "wifi", "connect", ssid, "ifname", iface],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=35)
+    if not _is_valid_iface(iface) or not _is_safe_cli_value(ssid):
+        return False
+    try:
+        cp = subprocess.run(["sudo", "nmcli", "device", "wifi", "connect", ssid, "ifname", iface],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=35)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+        log.debug("nmcli connect error: %s", e)
+        return False
     if cp.returncode != 0:
         log.debug("nmcli connect failed: %s", cp.stderr.strip() if cp.stderr else "")
         return False
     return True
 
 def disconnect_client_wifi(iface: str):
+    if not _is_valid_iface(iface):
+        return
     if has_cmd("nmcli"):
         try:
             subprocess.run(["sudo", "nmcli", "device", "disconnect", iface],
@@ -535,6 +589,7 @@ class UiState(EventDispatcher):
     geoip = StringProperty("Unknown")
     ap_ssid = StringProperty("N/A")
     ip_address = StringProperty("N/A")
+    host_ip = StringProperty("N/A")
     connected_clients = NumericProperty(0)
     uptime = StringProperty("N/A")
     hostname = StringProperty("N/A")
@@ -555,7 +610,7 @@ class UiState(EventDispatcher):
             ssid, iface = parse_hostapd_conf()
             self._hostapd_cache.update(mtime=st.st_mtime, ssid=ssid, iface=iface)
             return ssid, iface
-        except FileNotFoundError:
+        except OSError:
             return None, None
 
     def _determine_interfaces(self):
@@ -567,16 +622,41 @@ class UiState(EventDispatcher):
         else:
             log.warning("Could not determine AP interface from hostapd.conf, using defaults.")
 
+    def _read_client_ssid(self, iface: str) -> str:
+        if not _is_valid_iface(iface):
+            return "Disconnected"
+        if has_cmd("iwgetid"):
+            ssid = run_cmd(["iwgetid", iface, "-r"])
+            if ssid:
+                return ssid
+        if has_cmd("nmcli"):
+            out = run_cmd(["nmcli", "-t", "--escape", "no", "-f", "ACTIVE,SSID", "dev", "wifi", "list", "ifname", iface], timeout=5)
+            for line in out.splitlines():
+                if line.startswith("yes:"):
+                    ssid = line[4:].strip()
+                    if ssid:
+                        return ssid
+        out = run_cmd(["sudo", "wpa_cli", "-i", iface, "status"], timeout=4)
+        for line in out.splitlines():
+            if line.startswith("ssid="):
+                ssid = line.split("=", 1)[1].strip()
+                if ssid:
+                    return ssid
+        return "Connected"
+
     def collect_snapshot(self):
         snap = {}
         host_ip = self._get_ip(self.host_iface)
+        snap['host_ip'] = host_ip or "N/A"
         snap['net_status'] = "ON" if host_ip else "OFF"
-        snap['client_ssid'] = run_cmd(f"iwgetid {self.host_iface} -r") if snap['net_status'] == "ON" else "Disconnected"
+        snap['client_ssid'] = self._read_client_ssid(self.host_iface) if host_ip else "Disconnected"
         status = run_cmd(["systemctl", "is-active", "hostapd"])
         snap['ap_status'] = "ON" if status == "active" else "OFF"
-        raw = run_cmd(["cat", "/sys/class/thermal/thermal_zone0/temp"])
-        if raw:
-            snap['cpu_temp'] = int(raw)/1000
+        try:
+            raw = Path("/sys/class/thermal/thermal_zone0/temp").read_text(encoding="utf-8").strip()
+            snap['cpu_temp'] = int(raw) / 1000.0
+        except (OSError, ValueError):
+            snap['cpu_temp'] = 0.0
         snap['hostname'] = run_cmd(["hostname"]) or "N/A"
         uptime_output = run_cmd(["uptime", "-p"])
         snap['uptime'] = uptime_output.replace("up ", "") if uptime_output else "N/A"
@@ -614,9 +694,9 @@ class UiState(EventDispatcher):
             r = HTTP.get(url, timeout=5)
             r.raise_for_status()
             data = r.json()
-            if data.get('status') == 'success':
-                city = data.get('city', 'N/A')
-                country = data.get('country', 'N/A')
+            if isinstance(data, dict) and data.get('status') == 'success':
+                city = _clean_text(data.get('city'), max_len=32, fallback='N/A')
+                country = _clean_text(data.get('country'), max_len=32, fallback='N/A')
                 return f"{city}, {country}"
             return "API Error"
         def _done(result, err):
@@ -1003,7 +1083,6 @@ class InfoScreen(Screen):
         self.rect.size = instance.size
 
     def refresh(self):
-        ip_host = STATE._get_ip(STATE.host_iface) or "N/A"
         info_data = {
             "AP Status": STATE.ap_status,
             "AP SSID": STATE.ap_ssid,
@@ -1015,7 +1094,7 @@ class InfoScreen(Screen):
             "GeoIP": STATE.geoip,
             "VPN Status": STATE.vpn_name if STATE.vpn_status == 'ON' else "OFF",
             "Internet SSID": STATE.client_ssid,
-            "Internet IP": ip_host,
+            "Internet IP": STATE.host_ip,
         }
         for key, label in self.info_labels.items():
             label.text = str(info_data.get(key, "N/A"))
@@ -1026,7 +1105,7 @@ class InfoScreen(Screen):
             return
 
         host_iface = STATE.host_iface
-        host_ip = STATE._get_ip(host_iface)
+        host_ip = STATE.host_ip if STATE.host_ip and STATE.host_ip != "N/A" else None
         if not host_ip:
             show_message("Speed Test", f"Client Wi‑Fi ({host_iface}) is offline.", is_error=True)
             self.speed_value.text = "No Wi‑Fi"
@@ -1139,14 +1218,16 @@ class InfoScreen(Screen):
             self._speedtest_running = False
             self.speed_btn.disabled = False
             if err:
-                show_message("Speed Test", str(err), is_error=True, position='center')
+                short_err = str(err).splitlines()[0][:80]
+                show_message("Speed Test", f"Failed: {short_err}", is_error=True, position='center')
                 self.speed_value.text = "Failed"
                 log.debug("Speed test error: %s", err)
                 return
 
             iface = result.get('iface', '?')
             src = result.get('src', '?')
-            ping = f"{result.get('ping_ms', 0):.0f} ms" if result.get('ping_ms') is not None else "N/A"
+            raw_ping = result.get('ping_ms')
+            ping = f"{float(raw_ping):.0f} ms" if isinstance(raw_ping, (int, float)) else "N/A"
             down = f"{(result.get('down_bps') or 0)/1e6:.2f}"
             up = f"{(result.get('up_bps') or 0)/1e6:.2f}"
             # Two-line display
@@ -1159,6 +1240,7 @@ class WifiScreen(Screen):
     def __init__(self, **kw):
         super().__init__(**kw)
         self._connecting = False
+        self._scanning = False
         self._auto_jobs = []
 
         root = BoxLayout(orientation='vertical', padding=THEME.PADDING, spacing=THEME.SPACING)
@@ -1259,8 +1341,9 @@ class WifiScreen(Screen):
         run_bg(_task, _done)
 
     def refresh_networks(self):
-        if self._connecting:
+        if self._connecting or self._scanning:
             return
+        self._scanning = True
         self.list_grid.clear_widgets()
         self._add_info_row("Scanning saved networks in range...")
         show_busy_indicator()
@@ -1297,6 +1380,7 @@ class WifiScreen(Screen):
             return {"in_range": in_range, "out_of_range": out_of_range}
 
         def _done(result, err):
+            self._scanning = False
             hide_busy_indicator()
             self.list_grid.clear_widgets()
             if err or not result:
@@ -1311,11 +1395,12 @@ class WifiScreen(Screen):
                 # Show in-range networks (current at top, disabled)
                 for item in in_range:
                     ssid = item["ssid"]
+                    safe_ssid = escape_markup(ssid)
                     sig = item["signal"]
                     sec = item["security"] or ""
                     secure = any(k in sec for k in ("WPA", "WEP", "SAE"))
                     fa_icon = "\uf023" if secure else "\uf09c"
-                    label_text = f"{ssid}   {sig}% [font={FA_FONT_FILE}]{fa_icon}[/font]"
+                    label_text = f"{safe_ssid}   {sig}% [font={FA_FONT_FILE}]{fa_icon}[/font]"
                     btn = ThemedButton(text=label_text)
                     if item["current"]:
                         btn.disabled = True
@@ -1328,7 +1413,8 @@ class WifiScreen(Screen):
                 if out_of_range:
                     self._add_info_row("Saved (out of range):")
                     for ssid in out_of_range:
-                        btn = ThemedButton(text=f"{ssid}   out of range")
+                        safe_ssid = escape_markup(ssid)
+                        btn = ThemedButton(text=f"{safe_ssid}   out of range")
                         btn.disabled = True
                         btn.bg_color = THEME.BUTTON_BG_PRESSED
                         self.list_grid.add_widget(btn)
@@ -1366,6 +1452,7 @@ class VpnScreen(Screen):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.vpn_button_grid = None
+        self._vpn_busy = False
         root = BoxLayout(orientation='vertical', padding=THEME.PADDING, spacing=THEME.SPACING)
         root.canvas.before.clear()
         from kivy.graphics import Color, Rectangle
@@ -1409,7 +1496,7 @@ class VpnScreen(Screen):
             vpn_file = config.get("file")
             if not vpn_file:
                 continue
-            button = ThemedButton(text=display_name)
+            button = ThemedButton(text=escape_markup(display_name))
             if STATE.vpn_status == "ON" and STATE.vpn_name == display_name:
                 button.bg_color = THEME.ACCENT_COLOR
             else:
@@ -1417,23 +1504,42 @@ class VpnScreen(Screen):
             button.bind(on_release=partial(self.toggle_vpn, vpn_file, display_name))
             self.vpn_button_grid.add_widget(button)
 
+    @staticmethod
+    def _resolve_ovpn_path(vpn_file) -> Path:
+        if not isinstance(vpn_file, str) or not vpn_file or "\x00" in vpn_file:
+            raise ValueError("Invalid VPN profile filename")
+        if Path(vpn_file).is_absolute():
+            raise ValueError("VPN profile path must be relative to assets/ovpn")
+        ovpn_root = OVPN_DIR.resolve()
+        candidate = (ovpn_root / vpn_file).resolve()
+        if not candidate.is_relative_to(ovpn_root):
+            raise ValueError("VPN profile path escapes assets/ovpn directory")
+        if candidate.suffix.lower() != ".ovpn" or not candidate.is_file():
+            raise FileNotFoundError(f"VPN profile not found: {candidate.name}")
+        return candidate
+
     def toggle_vpn(self, vpn_file, display_name, *args):
+        if self._vpn_busy:
+            return
+        self._vpn_busy = True
         show_busy_indicator()
         connect_timeout = CONFIG.get("vpn_connect_timeout", 40)
+        disconnect_timeout = CONFIG.get("vpn_disconnect_timeout", 15)
 
         def _task():
-            # Stop any existing VPN
-            run_cmd(["sudo", "killall", "openvpn"])
+            config_path = self._resolve_ovpn_path(vpn_file)
+            # Stop any existing VPN and wait briefly for clean teardown before starting the next
+            if _is_openvpn_running() or _list_tun_tap_ifaces():
+                run_cmd(["sudo", "killall", "openvpn"])
+                _wait_for_vpn_down(timeout=disconnect_timeout)
             # Start requested VPN
-            config_path = OVPN_DIR / vpn_file
-            if not config_path.exists():
-                raise FileNotFoundError(str(config_path))
             run_cmd(["sudo", "openvpn", "--daemon", "--config", str(config_path)])
             # Wait until actually up (tun/tap has an IPv4), or fail
             iface, ip = _wait_for_vpn_up(timeout=connect_timeout)
             return {"iface": iface, "ip": ip}
 
         def _done(result, err):
+            self._vpn_busy = False
             hide_busy_indicator()
             if err:
                 show_message("VPN", f"Connect failed: {err}", is_error=True)
@@ -1449,6 +1555,9 @@ class VpnScreen(Screen):
         run_bg(_task, _done)
 
     def disconnect_vpn(self, *args):
+        if self._vpn_busy:
+            return
+        self._vpn_busy = True
         show_busy_indicator()
         disconnect_timeout = CONFIG.get("vpn_disconnect_timeout", 15)
 
@@ -1458,6 +1567,7 @@ class VpnScreen(Screen):
             return True
 
         def _done(result, err):
+            self._vpn_busy = False
             hide_busy_indicator()
             if err:
                 show_message("VPN", f"Disconnect failed: {err}", is_error=True)
